@@ -96,7 +96,7 @@ export function createServer({ env = process.env, fetchImpl, sleep } = {}) {
     annotations: { title: "Bundle agent events for an offline check", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, guard(async ({ run_id, indices }) => {
     const res = client.exportEvents({ runId: run_id, indices });
-    res.check_offline = `augmentev-verify agent-events ${res.saved_to} --pins fabric-log-v1.json  (verifier and pins: ${VERIFY_URL})`;
+    res.check_offline = `augmentev-verify agent-events ${res.saved_to} --pins fabric-log-v2.json  (verifier and pins: ${VERIFY_URL})`;
     return res;
   }));
 
@@ -114,7 +114,7 @@ export function createServer({ env = process.env, fetchImpl, sleep } = {}) {
   }, guard(async ({ index, wait_seconds }) => {
     const res = await client.getProof({ index, waitSeconds: wait_seconds ?? 0 });
     if (res.status === "ready") {
-      res.check_offline = `augmentev-verify log-proof proof.json --pins fabric-log-v1.json --audit agent-record.json  (run in ${res.saved_to}; verifier and pins: ${VERIFY_URL})`;
+      res.check_offline = `augmentev-verify log-proof proof.json --pins fabric-log-v2.json --audit agent-record.json  (run in ${res.saved_to}; verifier and pins: ${VERIFY_URL})`;
     }
     return res;
   }));

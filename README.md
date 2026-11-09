@@ -74,12 +74,12 @@ The remote connector has four tools: `record_action`, `record_event`, `get_proof
 Download the verifier and the published log keys from <https://augmentev.com/verify>, then run this in the record's folder:
 
 ```bash
-augmentev-verify log-proof proof.json --pins fabric-log-v1.json --audit agent-record.json
+augmentev-verify log-proof proof.json --pins fabric-log-v2.json --audit agent-record.json
 ```
 
 ## Pin the version
 
-For production agents, pin an exact version, such as `npx -y @augmentev/fabric-verify-mcp@0.2.1`, and update deliberately. The package ships a lockfile (`npm-shrinkwrap.json`) so its dependencies are fixed too.
+For production agents, pin an exact version, such as `npx -y @augmentev/fabric-verify-mcp@0.2.2`, and update deliberately. The package ships a lockfile (`npm-shrinkwrap.json`) so its dependencies are fixed too.
 
 ## Keep your agent key
 
