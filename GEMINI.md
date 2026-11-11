@@ -15,7 +15,7 @@ A proof shows that an exact record existed, unchanged, by a certain time, and wh
 
 ## Data
 
-Only a salted fingerprint of the action summary is stored, never the summary itself. Action details stay private: the public log holds only a salted fingerprint, the action kind and time, and coded identifiers that only you, or an auditor you give an audit pack to, can link to your assistant. Records are permanent. Keep personal data out of agent names.
+Only a salted fingerprint of the action summary is stored, never the summary itself. Action details stay private: the public log holds only a salted fingerprint, the action kind and time, and coded identifiers that only you, or an auditor you give an audit pack to, can link to your assistant. Records cannot be edited or deleted once logged, so keep personal data out of agent names. Records made before 9 November 2026 were in an earlier log that is retired and can no longer be fetched.
 
 Records made through this remote connector are signed by a key AugmentEV hosts for your account and are labelled "augmentev-hosted"; only this connector can make records with that label. For records signed by a key only your agent holds, use the local connector: `npx -y @augmentev/fabric-verify-mcp`.
 
