@@ -6,7 +6,7 @@ Each time the agent records an action, this server signs a short record **on you
 
 A proof shows that **this exact record existed, unchanged, by a certain time.** It does not show that what the record describes is true.
 
-Your text stays with you. Each record sends a salted fingerprint of it, plus the signature. **Action details stay private. The public log holds only a salted fingerprint, the action kind and time, and coded identifiers that only you, or an auditor you give an audit pack to, can link to your agents.** Records cannot be edited or deleted once logged. Records made before 9 November 2026 were in an earlier log that is retired and can no longer be fetched. AugmentEV keeps the agent name, key name and public key in an erasable store so they can go into your audit packs, so never put personal data in `FABRIC_AGENT` or `FABRIC_KID`.
+Your text stays with you. Each record sends a salted fingerprint of it, plus the signature. **Action details stay private. The public log holds only a salted fingerprint, the action kind and time, and coded identifiers that only you, or an auditor you give an audit pack to, can link to your agents.** You cannot edit or delete a record once it is logged. Records made before 9 November 2026 were in an earlier log that we retired and can no longer be fetched. AugmentEV keeps the agent name, key name and public key in an erasable store so they can go into your audit packs, so never put personal data in `FABRIC_AGENT` or `FABRIC_KID`.
 
 ## Price
 
