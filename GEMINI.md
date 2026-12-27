@@ -1,6 +1,6 @@
 # Fabric Verify
 
-Fabric Verify records what an AI agent did. Each record is signed and added to a public, append-only log anchored with independent witnesses. Anyone can check a record's proof offline with the free verifier at https://augmentev.com/verify.
+Fabric Verify records what an AI agent did. Each record is signed and added to a public, append-only log that outside witnesses co-sign. Anyone can check a record's proof offline with the free verifier at https://augmentev.com/verify.
 
 ## Tools
 

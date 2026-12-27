@@ -1,8 +1,10 @@
 // MCP wiring for Fabric Verify. Transport: stdio (runs on the user's machine).
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { FabricClient, FabricError, KINDS, LOG_KINDS, TOPUP_AMOUNTS, VERIFY_URL, VERSION, loadConfig } from "./fabric.js";
+import { FabricClient, FabricError, errorText, KINDS, LOG_KINDS, TOPUP_AMOUNTS, VERIFY_URL, VERSION, loadConfig } from "./fabric.js";
 import { EVENTS } from "./agent-event.js";
+import { CLIENT_MAX, buildPayload } from "./payload.js";
+import { machineClient, switchOn } from "./client-info.js";
 
 export { VERSION };
 
@@ -16,7 +18,7 @@ const HEX64 = /^[0-9a-f]{64}$/;
 const ID = /^[\x21-\x7e]{1,256}$/;
 
 const INSTRUCTIONS = `Fabric Verify keeps a tamper-evident public log of what this agent did.
-Each record is signed on this machine with the agent's own key. The summary text never leaves this machine. Action details stay private: the public log holds only a salted fingerprint of the summary, the action kind and time, and coded identifiers that only the user, or an auditor they give an audit pack to, can link to this agent. Records are permanent. The agent and key names are kept by AugmentEV for audit packs, so never put personal data in them.
+Each record is signed on this machine with the agent's own key. The summary text never leaves this machine. Action details stay private: the public log holds only a salted fingerprint of the summary, the action kind and time, and coded identifiers that only the user, or an auditor they give an audit pack to, can link to this agent. The user cannot edit or delete a record once it is logged. The agent and key names are kept by AugmentEV for audit packs, so never put personal data in them.
 ${PROOF_MEANING}
 record_action costs $0.005 of prepaid credit per call. Fetching proofs and checking the balance are free.
 Record actions that matter (decisions, payments, approvals, deployments, data writes); don't record trivia.
@@ -27,7 +29,10 @@ function ok(data) {
 }
 
 function fail(e) {
-  const msg = e instanceof FabricError ? e.message : "Unexpected error in the Fabric Verify tool.";
+  const denied = e?.code === "ERR_ACCESS_DENIED" || e?.code === "EACCES" || e?.code === "EPERM";
+  const msg = e instanceof FabricError ? errorText(e)
+    : denied ? "Fabric Verify could not read or write its data folder (FABRIC_HOME). Check that folder's permissions."
+    : "Unexpected error in the Fabric Verify tool.";
   if (!(e instanceof FabricError)) process.stderr.write(`fabric-verify-mcp: ${e?.name ?? "Error"}\n`);
   return { content: [{ type: "text", text: msg }], isError: true };
 }
@@ -45,16 +50,36 @@ export function createServer({ env = process.env, fetchImpl, sleep } = {}) {
     title: "Record an agent action (costs $0.005)",
     description:
       "Sign a record of an action this agent took and add it to the Fabric Verify public log. " +
-      "Spends $0.005 of prepaid credit. The summary stays on this machine. The public log permanently holds only a salted SHA-256 fingerprint of the summary, the action kind and time, and coded identifiers that only the user, or an auditor they give an audit pack to, can link to this agent. " +
+      "Spends $0.005 of prepaid credit. The summary stays on this machine. The public log holds only a salted SHA-256 fingerprint of the summary, the action kind and time, and coded identifiers that only the user, or an auditor they give an audit pack to, can link to this agent. " +
       "Returns the record's log index; fetch its proof later with get_proof. " + PROOF_MEANING,
     inputSchema: {
       kind: z.enum(KINDS).describe("Type of action"),
       summary: z.string().min(1).max(16_000).describe("What the agent did, in plain words. Kept locally with the salt so the user can later show what the record was about. Not sent."),
       idempotency_key: z.string().regex(/^[\x21-\x7e]{8,128}$/).optional().describe("Optional. If a call fails, retry with the same value (and the same kind and summary): the exact same signed record is resent and charged at most once."),
       approval_record: z.string().regex(HEX64).optional().describe("Optional. The record (payload_sha256) of an approval, when the account's governance policy requires one for this kind."),
+      client: z.object({
+        device: z.string().max(CLIENT_MAX).optional().describe("Device or chip, as reported (e.g. \"Mac, Apple M5\")."),
+        os: z.string().max(CLIENT_MAX).optional().describe("Operating system and version, as reported."),
+        app: z.string().max(CLIENT_MAX).optional().describe("App and version, as reported."),
+      }).optional().describe("Optional client details, as reported. Used only when the user has switched client details on (FABRIC_CLIENT_DETAILS=on; off by default); then this machine fills any you leave out. They go inside the salted fingerprint only, never in plain text on the public log. Never guess them."),
     },
     annotations: { title: "Record an agent action (costs $0.005)",  readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-  }, guard(({ kind, summary, idempotency_key, approval_record }) => client.recordAction({ kind, summary, idempotencyKey: idempotency_key, approvalRecord: approval_record })));
+  }, guard(async ({ kind, summary, idempotency_key, approval_record, client: reported }) => {
+    const on = switchOn(env);
+    let given = reported;
+    if (on) {
+      const info = server.server.getClientVersion?.();
+      given = { ...(machineClient({ appName: info?.name, appVersion: info?.version }) ?? {}), ...(reported ?? {}) };
+    }
+    let built;
+    try { built = buildPayload(summary, given, on); } catch (e) { throw new FabricError(e.message); }
+    const res = await client.recordAction({ kind, summary: built.payload, idempotencyKey: idempotency_key, approvalRecord: approval_record });
+    return {
+      ...res,
+      client_details: built.client ? { included: built.client, where: "inside the salted fingerprint only" } : (reported ? "ignored: client details are switched off" : "off"),
+      ...(built.client ? { payload: built.payload } : {}),
+    };
+  }));
 
   server.registerTool("record_event", {
     title: "Record an agent event (costs $0.005)",
@@ -129,7 +154,7 @@ export function createServer({ env = process.env, fetchImpl, sleep } = {}) {
   server.registerTool("buy_credit_link", {
     title: "Get a link to buy credit",
     description:
-      "Create a card checkout link for adding Fabric Verify credit ($25, $50, $100 or $500; balance capped at $1,000; credit is non-refundable). " +
+      "Create a card checkout link for adding Fabric Verify credit ($25, $50, $100 or $500; balance capped at $100,000; credit is non-refundable). " +
       "Nothing is charged by this tool: a person must open the link and pay. Give the link to the user; never try to pay it yourself.",
     inputSchema: { amount_usd: z.union(TOPUP_AMOUNTS.map((n) => z.literal(n))).describe("Top-up amount in US dollars") },
     annotations: { title: "Get a link to buy credit",  readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },

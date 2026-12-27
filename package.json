@@ -1,6 +1,6 @@
 {
   "name": "@augmentev/fabric-verify-mcp",
-  "version": "0.2.2",
+  "version": "0.2.6",
   "description": "MCP server for Fabric Verify: your agent signs a record of each action locally and gets a public, offline-checkable proof that the record existed, unchanged, by a certain time.",
   "mcpName": "ai.augmentev/fabric-verify",
   "type": "module",
@@ -18,7 +18,8 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/unit.test.js test/agent-event.test.js",
+    "test": "node --test test/unit.test.js test/agent-event.test.js test/cose.test.js test/client-details.test.js test/lost-answer.test.js",
+    "test:cose": "node --test test/cose.test.js",
     "test:e2e": "node --test test/e2e.test.js"
   },
   "keywords": [
@@ -31,7 +32,7 @@
   ],
   "homepage": "https://augmentev.com/fabric-verify",
   "bugs": {
-    "url": "https://github.com/AugmentEVzero/fabric-verify-mcp/issues",
+    "url": "https://github.com/AugmentEV/fabric-verify-mcp/issues",
     "email": "support@augmentev.com"
   },
   "license": "Apache-2.0",
@@ -44,6 +45,6 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/AugmentEVzero/fabric-verify-mcp.git"
+    "url": "git+https://github.com/AugmentEV/fabric-verify-mcp.git"
   }
 }

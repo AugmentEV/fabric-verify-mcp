@@ -10,8 +10,19 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, st
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { BUNDLE_FORMAT, EventError, buildEvent, eventKind } from "./agent-event.js";
+import { ALG_ED25519, ALG_ML_DSA_65, COSE_MEDIA_TYPE, saltedPreimage, signRecord } from "./cose.js";
+import { findSecrets } from "./secrets.js";
 
-export const VERSION = "0.2.2";
+/** Per-attempt and whole-call time limits, so a slow API never holds a turn for long. */
+export const ATTEMPT_TIMEOUT_MS = 8_000;
+export const CALL_BUDGET_MS = 20_000;
+
+export const VERSION = "0.2.6";
+/** Record formats: "json" (signed JSON statement, the default) or "cose" (fabric-cose-profile-v1). */
+export const RECORD_FORMATS = ["json", "cose"];
+/** COSE signing algorithms: Ed25519 (COSE -19, default) or ML-DSA-65 (COSE -49) on a dedicated key. */
+export const COSE_ALGS = ["ed25519", "ml-dsa-65"];
+const HEX64_RE = /^[0-9a-f]{64}$/;
 export const CONTEXT = "augmentev-fabric-log-statement-v1\n";
 export const KINDS = [
   "tool_call", "model_output", "message_sent", "data_read", "data_write", "file_write",
@@ -42,6 +53,18 @@ export function clean(text, max = 200) {
   return String(text ?? "").replace(CONTROL_RE, " ").slice(0, max);
 }
 
+/** Mark the error for a record whose outcome is unknown with the key that resends it. Errors of other types pass as they are. */
+function withRetryKey(e, key) {
+  if (e instanceof FabricError) { e.retryKey = key; e.retryable = true; }
+  return e;
+}
+
+/** What to tell the assistant: for an unknown outcome, how to retry without a second record or charge. */
+export function errorText(e) {
+  if (!e.retryKey) return e.message;
+  return `${e.message.replace(/[.]?$/, ".")} This record may or may not be in the log. To retry safely, repeat the same call with idempotency_key "${e.retryKey}": the same signed record is sent again and charged at most once. Without that key, a repeat could be recorded and charged twice.`;
+}
+
 /** Retry-After in seconds, clamped to 1..60 (default 60 when missing or not a number). */
 export function retryAfterSeconds(headers, fallback = 60) {
   const raw = headers.get("retry-after");
@@ -58,9 +81,19 @@ export function loadConfig(env = process.env) {
     kid: env.FABRIC_KID || `${agent}-key-1`,
     home: env.FABRIC_HOME || join(homedir(), ".fabric-verify"),
     maxSpendMicros: Math.round(Number(env.FABRIC_MAX_SPEND_USD ?? "1") * 1_000_000),
+    // JSON by default, COSE opt-in (FABRIC_RECORD_FORMAT=cose). The log accepts both
+    // side by side after the cutover (intake "both", founder 15 Nov 2026), so a JSON
+    // default works before and after it and stays checkable with verifier 0.6.2.
+    format: env.FABRIC_RECORD_FORMAT || "json",
+    coseAlg: env.FABRIC_COSE_ALG || "ed25519",
+    // ML-DSA-65 for COSE signs with the empty context, so it gets its own key and key id.
+    coseMlDsaKid: env.FABRIC_COSE_MLDSA_KID || `${agent}-cose-mldsa65-1`,
   };
   if (!NAME_RE.test(cfg.agent)) throw new FabricError("FABRIC_AGENT must be printable ASCII without spaces, up to 256 characters");
   if (!NAME_RE.test(cfg.kid)) throw new FabricError("FABRIC_KID must be printable ASCII without spaces, up to 256 characters");
+  if (!RECORD_FORMATS.includes(cfg.format)) throw new FabricError("FABRIC_RECORD_FORMAT must be json or cose");
+  if (!COSE_ALGS.includes(cfg.coseAlg)) throw new FabricError("FABRIC_COSE_ALG must be ed25519 or ml-dsa-65");
+  if (!NAME_RE.test(cfg.coseMlDsaKid) || cfg.coseMlDsaKid === cfg.kid) throw new FabricError("FABRIC_COSE_MLDSA_KID must be printable ASCII without spaces and differ from FABRIC_KID");
   if (!Number.isFinite(cfg.maxSpendMicros) || cfg.maxSpendMicros < 0) throw new FabricError("FABRIC_MAX_SPEND_USD must be a number >= 0");
   const u = new URL(cfg.api);
   const local = u.hostname === "127.0.0.1" || u.hostname === "localhost";
@@ -122,12 +155,88 @@ export function makeRecord(sk, { agent, kid, kind, payload, now = new Date(), sa
   return { body: { statement, sig_alg: "ed25519", sig, public_key: publicKeyHex(sk) }, salt };
 }
 
+// ---- COSE record statements (fabric-cose-profile-v1, FABRIC_RECORD_FORMAT=cose) -------
+
+/** An ML-DSA-65 private key from a 32-byte seed (FIPS 204 KeyGen; PKCS#8 seed form). */
+export function mlDsa65KeyFromSeed(seed) {
+  if (seed.length !== 32) throw new FabricError("ML-DSA-65 seed must be 32 bytes");
+  const oid = Buffer.from("0609608648016503040312", "hex"); // 2.16.840.1.101.3.4.3.18
+  const algId = Buffer.concat([Buffer.from([0x30, oid.length]), oid]);
+  const priv = Buffer.concat([Buffer.from([0x80, 0x20]), seed]); // seed [0] IMPLICIT OCTET STRING
+  const body = Buffer.concat([Buffer.from([0x02, 0x01, 0x00]), algId, Buffer.from([0x04, priv.length]), priv]);
+  return createPrivateKey({ key: Buffer.concat([Buffer.from([0x30, body.length]), body]), format: "der", type: "pkcs8" });
+}
+
+/** Load (or create, 0600) the dedicated COSE ML-DSA-65 key. It never signs JSON records. */
+export function loadCoseMlDsaKey(home) {
+  ensurePrivateDir(home);
+  const path = join(home, "agent-cose-mldsa65.pem");
+  if (!existsSync(path)) {
+    let privateKey;
+    try {
+      ({ privateKey } = generateKeyPairSync("ml-dsa-65"));
+    } catch {
+      throw new FabricError("This Node.js has no ML-DSA-65 support (Node.js 24.7 or later has it). Use FABRIC_COSE_ALG=ed25519.");
+    }
+    try {
+      writeFileSync(path, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600, flag: "wx" });
+      return privateKey;
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+    }
+  }
+  const mode = statSync(path).mode & 0o777;
+  if (mode & 0o077) chmodSync(path, 0o600);
+  return createPrivateKey(readFileSync(path));
+}
+
+/** Raw public key (Ed25519: 32 bytes; ML-DSA-65: 1952 bytes). */
+export function rawPublicKey(sk) {
+  const spki = createPublicKey(sk).export({ format: "der", type: "spki" });
+  return spki.subarray(spki.length - (sk.asymmetricKeyType === "ml-dsa-65" ? 1952 : 32));
+}
+
+/** Check the log's key-registration answer for an agent key. */
+export function agentCoseIds(j, alg) {
+  const ok = j?.format === "augmentev/fabric-cose-key/v1" && j.alg === alg && j.signer === "agent"
+    && HEX64_RE.test(j.kid ?? "") && HEX64_RE.test(j.sub ?? "") && HEX64_RE.test(j.op ?? "") && j.iss === j.sub;
+  if (!ok) throw new FabricError("Unexpected key registration from Fabric Verify.");
+  return { kid: j.kid, sub: j.sub, op: j.op, iss: j.iss, signer: j.signer, alg: j.alg };
+}
+
+/**
+ * Sign one COSE record statement (agent mode) for an already-built JSON statement.
+ * The payload is SHA-256(salt || RFC 8785 statement); the statement and salt stay
+ * here (they are the audit pack's preimage). Ed25519 signatures are deterministic;
+ * Node's ML-DSA-65 uses the empty context and is hedged (randomised).
+ */
+export async function coseFromStatement(sk, ids, statement, salt) {
+  const full = { ...statement, v: statement.seq === undefined ? 1 : 2 };
+  const alg = sk.asymmetricKeyType === "ml-dsa-65" ? ALG_ML_DSA_65 : ALG_ED25519;
+  if (alg !== ids.alg) throw new FabricError("The registered key's algorithm differs from this key's.");
+  const digest = createHash("sha256").update(saltedPreimage(salt, full)).digest();
+  const cose = await signRecord({ alg, ids, kind: statement.kind, seq: statement.seq, payload: new Uint8Array(digest), sign: (m) => new Uint8Array(sign(null, m, sk)) });
+  return { statement: full, cose: Buffer.from(cose) };
+}
+
+/** Build and sign one COSE record. The payload itself is never part of the request. */
+export async function makeCoseRecord(sk, ids, { agent, kid, kind, payload, now = new Date(), salt = randomBytes(32) }) {
+  if (!LOG_KINDS.includes(kind)) throw new FabricError(`kind must be one of: ${KINDS.join(", ")}`);
+  const statement = {
+    agent, kid, kind,
+    payload_sha256: createHash("sha256").update(salt).update(payload).digest("hex"),
+    client_time: utcSeconds(now),
+  };
+  return { ...(await coseFromStatement(sk, ids, statement, salt)), salt };
+}
+
 export class FabricClient {
   constructor(cfg, { fetchImpl = (...a) => globalThis.fetch(...a), sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
     this.cfg = cfg;
     this.fetch = fetchImpl;
     this.sleep = sleep;
-    this.spentMicros = 0; // charged
+    this.spentMicros = 0; // charged, or possibly charged (see countSpend)
+    this.countedKeys = new Set(); // idempotency keys already counted in spentMicros
     this.reservedMicros = 0; // in flight (counted against the cap before sending)
     this._sk = null;
   }
@@ -135,6 +244,36 @@ export class FabricClient {
   get sk() {
     if (!this._sk) this._sk = loadAgentKey(this.cfg.home);
     return this._sk;
+  }
+
+  /** The key and key id COSE records are signed with (FABRIC_COSE_ALG). */
+  coseSigner() {
+    if (this.cfg.coseAlg === "ml-dsa-65") {
+      this._mlsk ??= loadCoseMlDsaKey(this.cfg.home);
+      return { sk: this._mlsk, kid: this.cfg.coseMlDsaKid, alg: ALG_ML_DSA_65, algName: "ml-dsa-65" };
+    }
+    return { sk: this.sk, kid: this.cfg.kid, alg: ALG_ED25519, algName: "ed25519" };
+  }
+
+  /**
+   * Register the COSE key with the log (free, idempotent) and get the keyed
+   * kid, sub and op it must sign: only the log can compute them. Cached on disk.
+   */
+  async coseIds(until) {
+    const { sk, kid, alg, algName } = this.coseSigner();
+    const pub = rawPublicKey(sk).toString("hex");
+    const dir = join(this.cfg.home, "cose-ids");
+    ensurePrivateDir(dir);
+    const path = join(dir, `${this.cfg.apiHost}-${createHash("sha256").update(`${this.cfg.agent}\n${kid}\n${pub}`).digest("hex").slice(0, 32)}.json`);
+    if (existsSync(path)) {
+      try { return agentCoseIds(JSON.parse(readFileSync(path, "utf8")), alg); } catch { /* re-register */ }
+    }
+    const r = await this.request("POST", "/v1/log/keys", { body: { agent: this.cfg.agent, kid, alg: algName, public_key: pub }, retries: 2, until });
+    if (!r.ok) throw await this.errorFrom(r);
+    const j = await r.json();
+    const ids = agentCoseIds(j, alg);
+    writePrivate(path, JSON.stringify(j));
+    return ids;
   }
 
   requireKey() {
@@ -147,24 +286,30 @@ export class FabricClient {
     return { authorization: `Bearer ${this.cfg.creditKey}`, accept: "application/json", "user-agent": `fabric-verify-mcp/${VERSION}`, ...extra };
   }
 
-  async request(method, path, { body, headers = {}, retries = 0 } = {}) {
+  async request(method, path, { body, raw, headers = {}, retries = 0, until = Date.now() + CALL_BUDGET_MS, trace = {} } = {}) {
     this.requireKey();
+    const left = () => until - Date.now();
     for (let attempt = 0; ; attempt++) {
       let r;
       try {
         r = await this.fetch(`${this.cfg.api}${path}`, {
           method,
-          headers: this.headers(body ? { "content-type": "application/json", ...headers } : headers),
-          body: body ? JSON.stringify(body) : undefined,
+          // `raw`: a COSE record statement, sent byte for byte.
+          headers: this.headers(raw ? { "content-type": COSE_MEDIA_TYPE, ...headers } : body ? { "content-type": "application/json", ...headers } : headers),
+          body: raw ?? (body ? JSON.stringify(body) : undefined),
           redirect: "error", // never follow a redirect with the credit key
-          signal: AbortSignal.timeout(30_000),
+          signal: AbortSignal.timeout(Math.max(1, Math.min(ATTEMPT_TIMEOUT_MS, left()))),
         });
       } catch (e) {
-        if (attempt < retries) { await this.sleep(500 * 2 ** attempt); continue; }
+        trace.unsure = true; // the service may have acted on it
+        const wait = 500 * 2 ** attempt;
+        if (attempt < retries && left() > wait + 1_000) { await this.sleep(wait); continue; }
         throw new FabricError(`Network error calling Fabric Verify: ${e.name === "TimeoutError" ? "timed out" : "request failed"}`, { retryable: true });
       }
-      if (r.status === 503 && attempt < retries) {
-        await this.sleep(Math.min(retryAfterSeconds(r.headers, 1), 10) * 1000 * (attempt + 1));
+      if (r.status >= 500) trace.unsure = true;
+      const wait503 = Math.min(retryAfterSeconds(r.headers, 1), 10) * 1000 * (attempt + 1);
+      if (r.status === 503 && attempt < retries && left() > wait503 + 1_000) {
+        await this.sleep(wait503);
         continue;
       }
       return r;
@@ -209,23 +354,121 @@ export class FabricClient {
    * The `governance` part of an append: the approval is presented only when the
    * account's policy gates this kind (naming one for an ungated kind is refused).
    */
-  async governanceFor(kind, approvalRecord) {
+  async governanceFor(kind, approvalRecord, until) {
     if (!approvalRecord) return undefined;
-    const r = await this.request("GET", "/v1/governance/policy", { retries: 2 });
+    const r = await this.request("GET", "/v1/governance/policy", { retries: 2, until });
     if (!r.ok) return undefined; // no policy service: the record still links its approval
     const j = await r.json().catch(() => ({}));
     return j?.policy?.approval?.kinds?.includes(kind) ? { approval_record: approvalRecord } : undefined;
   }
 
+  /** governanceFor for a record about to be sent: a failure here still names the retry key. */
+  async governanceOrRetry(kind, approvalRecord, until, { retryKey }) {
+    try { return await this.governanceFor(kind, approvalRecord, until); } catch (e) { throw withRetryKey(e, retryKey); }
+  }
+
+  donePath(idem) {
+    const dir = join(this.cfg.home, "done", this.cfg.apiHost);
+    ensurePrivateDir(join(this.cfg.home, "done"));
+    ensurePrivateDir(dir);
+    return join(dir, `${createHash("sha256").update(idem).digest("hex").slice(0, 32)}.json`);
+  }
+
+  /** A repeat of a call that already succeeded returns the original record, free. */
+  replayDone(idempotencyKey, { kind, summary, approvalRecord, format }) {
+    if (!idempotencyKey) return null;
+    const p = this.donePath(`${format}\n${idempotencyKey}`);
+    if (!existsSync(p)) return null;
+    const d = JSON.parse(readFileSync(p, "utf8"));
+    const same = d.kind === kind && d.summary_sha256 === createHash("sha256").update(summary).digest("hex") && (d.approval_record ?? null) === (approvalRecord ?? null);
+    if (!same) throw new FabricError("This idempotency_key was already used for a different action. Use a new key for a new action.", { code: "idempotency_mismatch" });
+    return { ...d.result, replayed: true };
+  }
+
+  markDone(idempotencyKey, { kind, summary, approvalRecord, format }, result) {
+    if (!idempotencyKey) return;
+    writePrivate(this.donePath(`${format}\n${idempotencyKey}`), JSON.stringify({
+      kind, summary_sha256: createHash("sha256").update(summary).digest("hex"), approval_record: approvalRecord ?? null, result,
+    }));
+  }
+
+  /**
+   * Count one record against the session's spend limit, once per idempotency
+   * key. Called when the log confirmed the record AND when the outcome is
+   * unknown (the request failed on the way, timed out, or the log answered
+   * with a server error): the log may have charged it.
+   *
+   * Security review 22 Dec 2026, M-C2 (1 Nov M7). Only a confirmed reply used
+   * to count, so a record that was charged but whose reply was lost counted
+   * as nothing; with a limit of two records, ten were charged. A retry with
+   * the same key resends the same record, which the log charges at most once,
+   * so it is counted at most once here too.
+   */
+  countSpend(idem) {
+    if (this.countedKeys.has(idem)) return;
+    this.countedKeys.add(idem);
+    this.spentMicros += PRICE_MICROS;
+  }
+
+  /**
+   * POST a signed record and read the reply. On a definite refusal (a client
+   * error that is not retryable, with no earlier attempt left unanswered)
+   * nothing was charged and the pending copy is removed. On any other failure
+   * the record counts against the spend limit, stays in the pending folder, and
+   * the error names the key that resends it: without that key a second call
+   * signs a new record, which the log would add and charge again.
+   */
+  async appendCounted({ countKey, retryKey, pPath, resent }, opts) {
+    const trace = { unsure: resent }; // resent: an earlier call left it unanswered
+    let r, reply;
+    try {
+      r = await this.request("POST", "/v1/log/append", { ...opts, trace });
+      // A reply cut off half way is a lost reply.
+      if (r.ok) reply = await r.json().catch(() => { throw new FabricError("The answer from Fabric Verify was lost.", { retryable: true }); });
+    } catch (e) {
+      this.countSpend(countKey);
+      throw withRetryKey(e, retryKey);
+    }
+    if (!r.ok) {
+      const err = await this.errorFrom(r);
+      if (!err.retryable && !trace.unsure) {
+        rmSync(pPath, { force: true }); // rejected for good: nothing was recorded
+        throw err;
+      }
+      this.countSpend(countKey);
+      throw withRetryKey(err, retryKey);
+    }
+    this.countSpend(countKey);
+    return { r, reply };
+  }
+
   /** Sign and append one record. Spends $0.005 of credit. */
   async recordAction({ kind, summary, idempotencyKey, approvalRecord, event }) {
     this.requireKey();
+    const secrets = findSecrets(summary);
+    if (secrets.length) {
+      throw new FabricError(`Not recorded: the text appears to contain ${secrets.join(", ")}. Rewrite it without the secret value (name the system or document instead).`, { code: "secret_refused" });
+    }
+    const format = this.cfg.format === "cose" ? "cose" : "json";
+    const prior = this.replayDone(idempotencyKey, { kind, summary, approvalRecord, format });
+    if (prior) return prior;
+    const result = await this.recordActionOnce({ kind, summary, idempotencyKey, approvalRecord, event });
+    this.markDone(idempotencyKey, { kind, summary, approvalRecord, format }, result);
+    return result;
+  }
+
+  async recordActionOnce({ kind, summary, idempotencyKey, approvalRecord, event }) {
     // Reserve before sending, so parallel calls cannot overshoot the session cap.
-    if (this.spentMicros + this.reservedMicros + PRICE_MICROS > this.cfg.maxSpendMicros) {
+    // A record already counted (its answer was lost) needs no new room to be sent again.
+    const until = Date.now() + CALL_BUDGET_MS; // one limit for the whole call
+    const counted = this.countedKeys.has(this.cfg.format === "cose" ? `cose\n${idempotencyKey}` : idempotencyKey);
+    const price = counted ? 0 : PRICE_MICROS;
+    if (this.spentMicros + this.reservedMicros + price > this.cfg.maxSpendMicros) {
       throw new FabricError(`Spend limit reached for this session ($${(this.cfg.maxSpendMicros / 1e6).toFixed(3)}, set by FABRIC_MAX_SPEND_USD). Ask the user before raising it.`, { code: "spend_limit" });
     }
-    this.reservedMicros += PRICE_MICROS;
+    this.reservedMicros += price;
     try {
+      if (this.cfg.format === "cose") return await this.recordCose({ kind, summary, idempotencyKey, approvalRecord, event, until });
       // A retry with the same idempotency key resends the exact same signed record (no second charge).
       let pending = null;
       let pPath = null;
@@ -249,21 +492,11 @@ export class FabricClient {
       pPath ??= this.pendingPath(idem);
       if (!pending) writePrivate(pPath, JSON.stringify({ idempotency_key: idem, kind, summary, approval_record: approvalRecord, salt_hex: salt.toString("hex"), request: body }));
 
-      const governance = await this.governanceFor(kind, approvalRecord);
-      const r = await this.request("POST", "/v1/log/append", { body: governance ? { ...body, governance } : body, headers: { "idempotency-key": idem }, retries: 3 });
-      if (!r.ok) {
-        const err = await this.errorFrom(r);
-        if (err.retryable || r.status >= 500) {
-          err.message += ` Retry with idempotency_key "${idem}" to resend the same signed record; it is charged at most once.`;
-        } else {
-          rmSync(pPath, { force: true }); // rejected for good: nothing was recorded
-        }
-        throw err;
-      }
-      const reply = await r.json();
-      this.spentMicros += PRICE_MICROS;
+      const send = { countKey: idem, retryKey: idem, pPath, resent: Boolean(pending) };
+      const governance = await this.governanceOrRetry(kind, approvalRecord, until, send);
+      const { r, reply } = await this.appendCounted(send, { body: governance ? { ...body, governance } : body, headers: { "idempotency-key": idem }, retries: 3, until });
       const index = reply?.ack?.ack?.leaf_index;
-      if (!Number.isSafeInteger(index) || index < 0) throw new FabricError("Unexpected reply from Fabric Verify (no leaf index). Your record and salt are kept in the pending folder.");
+      if (!Number.isSafeInteger(index) || index < 0) throw withRetryKey(new FabricError("Unexpected reply from Fabric Verify (no leaf index)."), idem);
       const balance = Number(r.headers.get("x-fabric-credit-balance-micros"));
       const dir = this.newRecordDir(index, body.statement.payload_sha256);
       writePrivate(join(dir, "record.json"), JSON.stringify({
@@ -281,8 +514,66 @@ export class FabricClient {
         saved_to: dir,
       };
     } finally {
-      this.reservedMicros -= PRICE_MICROS;
+      this.reservedMicros -= price;
     }
+  }
+
+  /**
+   * recordAction with FABRIC_RECORD_FORMAT=cose: the agent signs a
+   * fabric-cose-profile-v1 record statement over SHA-256(salt || statement) and
+   * the log stores exactly those bytes. Kept here: the salt, the JSON statement
+   * (the audit pack's preimage), the summary and the COSE bytes. A retry with
+   * the same idempotency key resends the same bytes (charged at most once).
+   */
+  async recordCose({ kind, summary, idempotencyKey, approvalRecord, event, until }) {
+    const { sk, kid } = this.coseSigner();
+    let pending = null;
+    let pPath = idempotencyKey ? this.pendingPath(`cose\n${idempotencyKey}`) : null;
+    if (pPath && existsSync(pPath)) {
+      pending = JSON.parse(readFileSync(pPath, "utf8"));
+      if (pending.summary !== summary || pending.kind !== kind || (pending.approval_record ?? null) !== (approvalRecord ?? null)) {
+        throw new FabricError("This idempotency_key was already used for a different action. Use a new key for a new action.", { code: "idempotency_mismatch" });
+      }
+    }
+    let statement, salt, cose;
+    if (pending) {
+      ({ statement } = pending);
+      salt = Buffer.from(pending.salt_hex, "hex");
+      cose = Buffer.from(pending.cose_hex, "hex");
+    } else {
+      const ids = await this.coseIds(until);
+      ({ statement, salt, cose } = await makeCoseRecord(sk, ids, { agent: this.cfg.agent, kid, kind, payload: Buffer.from(summary, "utf8") }));
+    }
+    const idem = idempotencyKey || statement.payload_sha256.slice(0, 32);
+    pPath ??= this.pendingPath(`cose\n${idem}`);
+    if (!pending) writePrivate(pPath, JSON.stringify({ idempotency_key: idem, kind, summary, approval_record: approvalRecord, salt_hex: salt.toString("hex"), statement, cose_hex: cose.toString("hex") }));
+
+    // Governance hint (never logged): the EntryID of an earlier approval record.
+    const send = { countKey: `cose\n${idem}`, retryKey: idem, pPath, resent: Boolean(pending) };
+    const governance = await this.governanceOrRetry(kind, approvalRecord, until, send);
+    const headers = { "idempotency-key": idem, ...(governance ? { "x-fabric-approval-record": governance.approval_record } : {}) };
+    const { r, reply } = await this.appendCounted(send, { raw: cose, headers, retries: 3, until });
+    const index = reply?.ack?.ack?.leaf_index;
+    const entryId = createHash("sha256").update(cose).digest("hex");
+    if (!Number.isSafeInteger(index) || index < 0) throw withRetryKey(new FabricError("Unexpected reply from Fabric Verify (no leaf index)."), idem);
+    if (reply?.ack?.ack?.record_id !== entryId) throw withRetryKey(new FabricError("Unexpected reply from Fabric Verify (the acknowledgement names another record)."), idem);
+    const balance = Number(r.headers.get("x-fabric-credit-balance-micros"));
+    const dir = this.newRecordDir(index, statement.payload_sha256);
+    writePrivate(join(dir, "record.json"), JSON.stringify({
+      format: "cose", index, kind, ...(event ? { event: event.event, run_id: event.runId ?? null } : {}), client_time: statement.client_time,
+      salt_hex: salt.toString("hex"), payload: summary, payload_sha256: statement.payload_sha256,
+      statement, statement_cose_hex: cose.toString("hex"), entry_id: entryId, receipt: reply, api: this.cfg.api,
+    }, null, 2));
+    this.writeAgentRecord(dir, rawPublicKey(sk).toString("hex"), kid);
+    rmSync(pPath, { force: true });
+    return {
+      index,
+      entry_id: entryId,
+      payload_sha256: statement.payload_sha256,
+      client_time: statement.client_time,
+      balance_usd: Number.isFinite(balance) ? balance / 1e6 : null,
+      saved_to: dir,
+    };
   }
 
   /**
@@ -425,9 +716,9 @@ export class FabricClient {
     return alt;
   }
 
-  writeAgentRecord(dir, pubHex) {
+  writeAgentRecord(dir, pubHex, kid = this.cfg.kid) {
     writePrivate(join(dir, "agent-record.json"), JSON.stringify({
-      format: "augmentev/fabric-audit-entry/v1", agent: this.cfg.agent, kid: this.cfg.kid, public_key_hex: pubHex,
+      format: "augmentev/fabric-audit-entry/v1", agent: this.cfg.agent, kid, public_key_hex: pubHex,
     }));
   }
 }
