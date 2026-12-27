@@ -7,14 +7,14 @@
     "url": "https://github.com/AugmentEV/fabric-verify-mcp",
     "source": "github"
   },
-  "version": "0.3.5",
+  "version": "0.3.6",
   "websiteUrl": "https://augmentev.com/fabric-verify",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@augmentev/fabric-verify-mcp",
-      "version": "0.2.6",
+      "version": "0.2.8",
       "transport": {
         "type": "stdio"
       },

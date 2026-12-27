@@ -17,7 +17,13 @@ import { findSecrets } from "./secrets.js";
 export const ATTEMPT_TIMEOUT_MS = 8_000;
 export const CALL_BUDGET_MS = 20_000;
 
-export const VERSION = "0.2.6";
+/** How long a record whose answer was lost is remembered, so the same call without its key resends it. */
+export const LOST_TTL_MS = 59 * 60_000;
+const LOST_CLAIM_MS = 30_000; // longer than one whole call
+const LOST_FILE = /^([0-9a-f]{32})\.([0-9a-f]{16})(?:\.(\d+))?\.json$/; // action.key[.claimed at].json
+export const REPEAT_NOTE = "An identical call was made less than an hour ago and its answer was lost, so this call sent that same record again: one record, charged at most once. If this was a new, separate action, record it again with a new idempotency_key.";
+
+export const VERSION = "0.2.8";
 /** Record formats: "json" (signed JSON statement, the default) or "cose" (fabric-cose-profile-v1). */
 export const RECORD_FORMATS = ["json", "cose"];
 /** COSE signing algorithms: Ed25519 (COSE -19, default) or ML-DSA-65 (COSE -49) on a dedicated key. */
@@ -62,7 +68,7 @@ function withRetryKey(e, key) {
 /** What to tell the assistant: for an unknown outcome, how to retry without a second record or charge. */
 export function errorText(e) {
   if (!e.retryKey) return e.message;
-  return `${e.message.replace(/[.]?$/, ".")} This record may or may not be in the log. To retry safely, repeat the same call with idempotency_key "${e.retryKey}": the same signed record is sent again and charged at most once. Without that key, a repeat could be recorded and charged twice.`;
+  return `${e.message.replace(/[.]?$/, ".")} This record may or may not be in the log. To retry safely, repeat the same call with idempotency_key "${e.retryKey}": the same signed record is sent again and charged at most once. Without that key, the exact same call within an hour is also treated as this record, but a reworded one could be recorded and charged twice. For a new, separate action, use a new idempotency_key.`;
 }
 
 /** Retry-After in seconds, clamped to 1..60 (default 60 when missing or not a number). */
@@ -231,8 +237,9 @@ export async function makeCoseRecord(sk, ids, { agent, kid, kind, payload, now =
 }
 
 export class FabricClient {
-  constructor(cfg, { fetchImpl = (...a) => globalThis.fetch(...a), sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  constructor(cfg, { fetchImpl = (...a) => globalThis.fetch(...a), sleep = (ms) => new Promise((r) => setTimeout(r, ms)), clock = () => Date.now() } = {}) {
     this.cfg = cfg;
+    this.clock = clock;
     this.fetch = fetchImpl;
     this.sleep = sleep;
     this.spentMicros = 0; // charged, or possibly charged (see countSpend)
@@ -442,6 +449,87 @@ export class FabricClient {
     return { r, reply };
   }
 
+  /** The signed copy kept for an idempotency key, or null. Read before the done file: a finished call writes that one first. */
+  readPending(path, { kind, summary, approvalRecord }) {
+    let pending;
+    try { pending = JSON.parse(readFileSync(path, "utf8")); } catch (e) { if (e?.code === "ENOENT") return null; throw e; }
+    if (pending.summary !== summary || pending.kind !== kind || (pending.approval_record ?? null) !== (approvalRecord ?? null)) {
+      throw new FabricError("This idempotency_key was already used for a different action. Use a new key for a new action.", { code: "idempotency_mismatch" });
+    }
+    return pending;
+  }
+
+  /**
+   * Records whose answer was lost (founder, 27 Dec 2026). An assistant may repeat a
+   * failed call without the retry key; that would sign a second record. So the key of
+   * each lost record is remembered under a fingerprint of the exact action, and the
+   * same action without a key takes it over. One small file per lost record, so two
+   * lost calls of the same action stay two records. A call takes a file over by renaming
+   * it, which only one of several calls or sessions can do. A record whose answer arrived
+   * is never remembered: a genuine second action is always a new record.
+   */
+  lostName({ kind, summary, approvalRecord, format }) {
+    const kid = format === "cose" && this.cfg.coseAlg === "ml-dsa-65" ? this.cfg.coseMlDsaKid : this.cfg.kid;
+    const account = createHash("sha256").update(this.cfg.creditKey).digest("hex");
+    return createHash("sha256").update(JSON.stringify([format, account, this.cfg.agent, kid, format === "cose" ? this.cfg.coseAlg : null, kind, approvalRecord ?? null, summary])).digest("hex").slice(0, 32);
+  }
+
+  /** Made only when a record is lost; until then null, unless `create`. */
+  lostDir(create = false) {
+    const dir = join(this.cfg.home, "lost", this.cfg.apiHost);
+    if (!create && !existsSync(dir)) return null;
+    ensurePrivateDir(join(this.cfg.home, "lost"));
+    ensurePrivateDir(dir);
+    return dir;
+  }
+
+  lostId(key) { return createHash("sha256").update(key).digest("hex").slice(0, 16); }
+
+  /**
+   * Take over the oldest lost record of this action, or the one of `only`; drops expired
+   * ones. Returns { key, id, path, pending } or null.
+   */
+  claimLost(name, action, only) {
+    const dir = this.lostDir();
+    if (!dir) return null;
+    const now = this.clock();
+    const found = [];
+    for (const f of readdirSync(dir)) {
+      const [, action_, id, claimed] = f.match(LOST_FILE) ?? [];
+      if (!id) continue;
+      const path = join(dir, f);
+      try {
+        const { key, at } = JSON.parse(readFileSync(path, "utf8"));
+        // Too old, or from the future (the clock was set back): a new call is a new record.
+        if (typeof key !== "string" || !(Math.abs(now - at) < LOST_TTL_MS)) { rmSync(path, { force: true }); continue; }
+        const free = !claimed || Math.abs(now - Number(claimed)) > LOST_CLAIM_MS;
+        if (action_ === name && free && (!only || only === key)) found.push({ key, at, id, path });
+      } catch (e) { if (e?.code !== "ENOENT") rmSync(path, { force: true }); } // unreadable; ENOENT: another session took it
+    }
+    for (const { key, id, path } of found.sort((a, b) => a.at - b.at || (a.key < b.key ? -1 : 1))) {
+      const mine = join(dir, `${name}.${id}.${now}.json`);
+      try { if (path !== mine) renameSync(path, mine); } catch { continue; } // another session was first
+      const pending = this.readPending(this.pendingPath(action.format === "cose" ? `cose\n${key}` : key), action);
+      if (pending && !existsSync(this.donePath(`${action.format}\n${key}`))) return { key, id, path: mine, pending };
+      rmSync(mine, { force: true }); // answered since, or its signed copy is gone
+    }
+    return null;
+  }
+
+  /** Remember a lost record; the hour runs from the first loss. */
+  rememberLost(name, key, format) {
+    if (existsSync(this.donePath(`${format}\n${key}`))) return; // another call got the answer
+    const dir = this.lostDir(true);
+    const id = this.lostId(key);
+    if (readdirSync(dir).some((f) => f.startsWith(`${name}.${id}.`))) return;
+    writePrivate(join(dir, `${name}.${id}.json`), JSON.stringify({ key, at: this.clock() }));
+  }
+
+  forgetLost(name, key) {
+    const dir = this.lostDir();
+    if (dir) for (const f of readdirSync(dir)) if (f.startsWith(`${name}.${this.lostId(key)}.`)) rmSync(join(dir, f), { force: true });
+  }
+
   /** Sign and append one record. Spends $0.005 of credit. */
   async recordAction({ kind, summary, idempotencyKey, approvalRecord, event }) {
     this.requireKey();
@@ -450,14 +538,30 @@ export class FabricClient {
       throw new FabricError(`Not recorded: the text appears to contain ${secrets.join(", ")}. Rewrite it without the secret value (name the system or document instead).`, { code: "secret_refused" });
     }
     const format = this.cfg.format === "cose" ? "cose" : "json";
-    const prior = this.replayDone(idempotencyKey, { kind, summary, approvalRecord, format });
+    const action = { kind, summary, approvalRecord, format };
+    let pending = idempotencyKey ? this.readPending(this.pendingPath(format === "cose" ? `cose\n${idempotencyKey}` : idempotencyKey), action) : null;
+    const prior = this.replayDone(idempotencyKey, action);
     if (prior) return prior;
-    const result = await this.recordActionOnce({ kind, summary, idempotencyKey, approvalRecord, event });
-    this.markDone(idempotencyKey, { kind, summary, approvalRecord, format }, result);
-    return result;
+    const name = this.lostName(action);
+    let claim = null;
+    // The memory is a safety net: a full or unreadable disk must not stop a record.
+    try { claim = this.claimLost(name, action, idempotencyKey); } catch { /* as if nothing was lost */ }
+    const key = idempotencyKey ?? claim?.key;
+    pending ??= claim?.pending ?? null;
+    try {
+      const result = await this.recordActionOnce({ kind, summary, idempotencyKey: key, approvalRecord, event, pending });
+      if (key) try { this.forgetLost(name, key); } catch { /* the done file covers it */ }
+      return claim && !idempotencyKey ? { ...result, repeat_of_lost_call: REPEAT_NOTE } : result;
+    } catch (e) {
+      try {
+        if (claim) renameSync(claim.path, join(this.lostDir(true), `${name}.${claim.id}.json`)); // hand it back
+      } catch { /* taken back by another session, or answered */ }
+      try { if (e?.retryKey) this.rememberLost(name, e.retryKey, format); } catch { /* the error still names the key */ }
+      throw e;
+    }
   }
 
-  async recordActionOnce({ kind, summary, idempotencyKey, approvalRecord, event }) {
+  async recordActionOnce({ kind, summary, idempotencyKey, approvalRecord, event, pending }) {
     // Reserve before sending, so parallel calls cannot overshoot the session cap.
     // A record already counted (its answer was lost) needs no new room to be sent again.
     const until = Date.now() + CALL_BUDGET_MS; // one limit for the whole call
@@ -468,19 +572,9 @@ export class FabricClient {
     }
     this.reservedMicros += price;
     try {
-      if (this.cfg.format === "cose") return await this.recordCose({ kind, summary, idempotencyKey, approvalRecord, event, until });
+      if (this.cfg.format === "cose") return await this.recordCose({ kind, summary, idempotencyKey, approvalRecord, event, pending, until });
       // A retry with the same idempotency key resends the exact same signed record (no second charge).
-      let pending = null;
-      let pPath = null;
-      if (idempotencyKey) {
-        pPath = this.pendingPath(idempotencyKey);
-        if (existsSync(pPath)) {
-          pending = JSON.parse(readFileSync(pPath, "utf8"));
-          if (pending.summary !== summary || pending.kind !== kind || (pending.approval_record ?? null) !== (approvalRecord ?? null)) {
-            throw new FabricError("This idempotency_key was already used for a different action. Use a new key for a new action.", { code: "idempotency_mismatch" });
-          }
-        }
-      }
+      let pPath = idempotencyKey ? this.pendingPath(idempotencyKey) : null;
       let body, salt;
       if (pending) {
         body = pending.request;
@@ -498,21 +592,27 @@ export class FabricClient {
       const index = reply?.ack?.ack?.leaf_index;
       if (!Number.isSafeInteger(index) || index < 0) throw withRetryKey(new FabricError("Unexpected reply from Fabric Verify (no leaf index)."), idem);
       const balance = Number(r.headers.get("x-fabric-credit-balance-micros"));
-      const dir = this.newRecordDir(index, body.statement.payload_sha256);
-      writePrivate(join(dir, "record.json"), JSON.stringify({
-        index, kind, ...(event ? { event: event.event, run_id: event.runId ?? null } : {}), client_time: body.statement.client_time,
-        salt_hex: salt.toString("hex"), payload: summary, payload_sha256: body.statement.payload_sha256,
-        request: body, receipt: reply, api: this.cfg.api,
-      }, null, 2));
-      this.writeAgentRecord(dir, body.public_key);
-      rmSync(pPath, { force: true });
-      return {
-        index,
-        payload_sha256: body.statement.payload_sha256,
-        client_time: body.statement.client_time,
-        balance_usd: Number.isFinite(balance) ? balance / 1e6 : null,
-        saved_to: dir,
-      };
+      try {
+        const dir = this.newRecordDir(index, body.statement.payload_sha256);
+        writePrivate(join(dir, "record.json"), JSON.stringify({
+          index, kind, ...(event ? { event: event.event, run_id: event.runId ?? null } : {}), client_time: body.statement.client_time,
+          salt_hex: salt.toString("hex"), payload: summary, payload_sha256: body.statement.payload_sha256,
+          request: body, receipt: reply, api: this.cfg.api,
+        }, null, 2));
+        this.writeAgentRecord(dir, body.public_key);
+        const result = {
+          index,
+          payload_sha256: body.statement.payload_sha256,
+          client_time: body.statement.client_time,
+          balance_usd: Number.isFinite(balance) ? balance / 1e6 : null,
+          saved_to: dir,
+        };
+        this.markDone(idempotencyKey, { kind, summary, approvalRecord, format: "json" }, result);
+        rmSync(pPath, { force: true });
+        return result;
+      } catch { // the log has it, so a repeat must be able to send the same record
+        throw withRetryKey(new FabricError("The record could not be saved on this machine. Check the free space and permissions of the Fabric Verify data folder (FABRIC_HOME)."), idem);
+      }
     } finally {
       this.reservedMicros -= price;
     }
@@ -525,16 +625,9 @@ export class FabricClient {
    * (the audit pack's preimage), the summary and the COSE bytes. A retry with
    * the same idempotency key resends the same bytes (charged at most once).
    */
-  async recordCose({ kind, summary, idempotencyKey, approvalRecord, event, until }) {
+  async recordCose({ kind, summary, idempotencyKey, approvalRecord, event, pending, until }) {
     const { sk, kid } = this.coseSigner();
-    let pending = null;
     let pPath = idempotencyKey ? this.pendingPath(`cose\n${idempotencyKey}`) : null;
-    if (pPath && existsSync(pPath)) {
-      pending = JSON.parse(readFileSync(pPath, "utf8"));
-      if (pending.summary !== summary || pending.kind !== kind || (pending.approval_record ?? null) !== (approvalRecord ?? null)) {
-        throw new FabricError("This idempotency_key was already used for a different action. Use a new key for a new action.", { code: "idempotency_mismatch" });
-      }
-    }
     let statement, salt, cose;
     if (pending) {
       ({ statement } = pending);
@@ -558,22 +651,28 @@ export class FabricClient {
     if (!Number.isSafeInteger(index) || index < 0) throw withRetryKey(new FabricError("Unexpected reply from Fabric Verify (no leaf index)."), idem);
     if (reply?.ack?.ack?.record_id !== entryId) throw withRetryKey(new FabricError("Unexpected reply from Fabric Verify (the acknowledgement names another record)."), idem);
     const balance = Number(r.headers.get("x-fabric-credit-balance-micros"));
-    const dir = this.newRecordDir(index, statement.payload_sha256);
-    writePrivate(join(dir, "record.json"), JSON.stringify({
-      format: "cose", index, kind, ...(event ? { event: event.event, run_id: event.runId ?? null } : {}), client_time: statement.client_time,
-      salt_hex: salt.toString("hex"), payload: summary, payload_sha256: statement.payload_sha256,
-      statement, statement_cose_hex: cose.toString("hex"), entry_id: entryId, receipt: reply, api: this.cfg.api,
-    }, null, 2));
-    this.writeAgentRecord(dir, rawPublicKey(sk).toString("hex"), kid);
-    rmSync(pPath, { force: true });
-    return {
-      index,
-      entry_id: entryId,
-      payload_sha256: statement.payload_sha256,
-      client_time: statement.client_time,
-      balance_usd: Number.isFinite(balance) ? balance / 1e6 : null,
-      saved_to: dir,
-    };
+    try {
+      const dir = this.newRecordDir(index, statement.payload_sha256);
+      writePrivate(join(dir, "record.json"), JSON.stringify({
+        format: "cose", index, kind, ...(event ? { event: event.event, run_id: event.runId ?? null } : {}), client_time: statement.client_time,
+        salt_hex: salt.toString("hex"), payload: summary, payload_sha256: statement.payload_sha256,
+        statement, statement_cose_hex: cose.toString("hex"), entry_id: entryId, receipt: reply, api: this.cfg.api,
+      }, null, 2));
+      this.writeAgentRecord(dir, rawPublicKey(sk).toString("hex"), kid);
+      const result = {
+        index,
+        entry_id: entryId,
+        payload_sha256: statement.payload_sha256,
+        client_time: statement.client_time,
+        balance_usd: Number.isFinite(balance) ? balance / 1e6 : null,
+        saved_to: dir,
+      };
+      this.markDone(idempotencyKey, { kind, summary, approvalRecord, format: "cose" }, result);
+      rmSync(pPath, { force: true });
+      return result;
+    } catch { // the log has it, so a repeat must be able to send the same record
+      throw withRetryKey(new FabricError("The record could not be saved on this machine. Check the free space and permissions of the Fabric Verify data folder (FABRIC_HOME)."), idem);
+    }
   }
 
   /**
