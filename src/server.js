@@ -28,22 +28,21 @@ function ok(data) {
   return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data };
 }
 
-function fail(e) {
+function fail(e, cfg) {
   const denied = e?.code === "ERR_ACCESS_DENIED" || e?.code === "EACCES" || e?.code === "EPERM";
   const msg = e instanceof FabricError ? errorText(e)
-    : denied ? "Fabric Verify could not read or write its data folder (FABRIC_HOME). Check that folder's permissions."
+    : denied ? "Fabric Verify could not read or write its data folder (" + (cfg.extension ? cfg.home : "FABRIC_HOME") + "). Check that folder's permissions."
     : "Unexpected error in the Fabric Verify tool.";
   if (!(e instanceof FabricError)) process.stderr.write(`fabric-verify-mcp: ${e?.name ?? "Error"}\n`);
   return { content: [{ type: "text", text: msg }], isError: true };
 }
 
-const guard = (fn) => async (args) => {
-  try { return ok(await fn(args)); } catch (e) { return fail(e); }
-};
-
 export function createServer({ env = process.env, fetchImpl, sleep } = {}) {
   const cfg = loadConfig(env);
   const client = new FabricClient(cfg, { fetchImpl, sleep });
+  const guard = (fn) => async (args) => {
+    try { return ok(await fn(args)); } catch (e) { return fail(e, cfg); }
+  };
   const server = new McpServer({ name: "fabric-verify", title: "Fabric Verify", version: VERSION }, { instructions: INSTRUCTIONS });
 
   server.registerTool("record_action", {
@@ -139,7 +138,9 @@ export function createServer({ env = process.env, fetchImpl, sleep } = {}) {
   }, guard(async ({ index, wait_seconds }) => {
     const res = await client.getProof({ index, waitSeconds: wait_seconds ?? 0 });
     if (res.status === "ready") {
-      res.check_offline = `augmentev-verify log-proof proof.json --pins fabric-log-v2.json --audit agent-record.json  (run in ${res.saved_to}; verifier and pins: ${VERIFY_URL})`;
+      const { check_command } = res;
+      delete res.check_command;
+      res.check_offline = `${check_command}  (run in ${res.saved_to}; verifier and pins: ${VERIFY_URL})`;
     }
     return res;
   }));

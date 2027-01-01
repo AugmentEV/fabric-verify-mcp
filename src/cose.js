@@ -5,19 +5,33 @@
 //
 // A record statement is a tagged COSE_Sign1 (tag 18) with an empty unprotected
 // header, a 32-byte payload (SHA-256 of the preimage) and this protected header:
-//   {1: alg, 4: kid, 15: {1: iss, 2: sub, -70030: {pv, op, [seq], kind, signer, assurance}},
+//   {1: alg, 4: kid, 15: {1: iss, 2: sub, -70030: {pv, op, [seq], [appr], kind, signer, assurance}},
 //    258: -16, 259: preimage content type}
+// A dual-signed record (profile v2, docs/fabric-verify/pq-dual/FORMAT.md) has alg -50
+// (ML-DSA-87), pv 2 and one more header, -70037: [-49, ML-DSA-65 signature].
 // The keyed ids (kid, sub, op) come from the log's key registration, because only
 // the log holds the tenant secret they are keyed with.
 
 export const PROFILE = "tag:augmentev.com,2026:fabric-cose/v1";
 export const ALG_ED25519 = -19;
 export const ALG_ML_DSA_65 = -49;
+export const ALG_ML_DSA_87 = -50;
+/** Profile v2: every record carries an ML-DSA-65 and an ML-DSA-87 signature. */
+export const PROFILE_DUAL = "tag:augmentev.com,2026:fabric-cose/v2";
+/** The name of a dual key's algorithm pair in key registration; its public key is pk65 || pk87. */
+export const DUAL_KEY_ALG = "ml-dsa-65+ml-dsa-87";
+export const PK65_LEN = 1952;
+export const PK87_LEN = 2592;
+const SIG65_LEN = 3309;
+const SIG87_LEN = 4627;
 export const CT_SALTED = "application/vnd.augmentev.fabric-salted-statement";
 export const COSE_MEDIA_TYPE = "application/cose";
 export const MAX_STATEMENT = 8192;
+/** Size limit of a dual-signed record only. */
+export const MAX_DUAL_STATEMENT = 12288;
 const HASH_SHA256 = -16;
 const C_FABRIC = -70030;
+const H_SIG65 = -70037;
 const HEX64 = /^[0-9a-f]{64}$/;
 const PRINTABLE = /^[\x21-\x7e]{1,256}$/;
 const MAX_SEQ = 2 ** 53 - 1;
@@ -28,6 +42,9 @@ const KINDS = new Set([
 ]);
 
 const utf8 = new TextEncoder();
+const NONE = new Uint8Array(0);
+/** External data under the ML-DSA-65 signature, so that it is no record of its own. */
+const SIG65_AAD = utf8.encode(`${PROFILE_DUAL}/ml-dsa-65`);
 
 export const toHex = (b) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
 export const fromHex = (s) => Uint8Array.from(s.match(/../g) ?? [], (x) => parseInt(x, 16));
@@ -90,20 +107,28 @@ export function cbor(v) {
 
 /**
  * The protected header of a record statement. `ids` = { kid (hex), sub, op, iss, signer }
- * as the log's key registration returned them.
+ * as the log's key registration returned them. For a dual-signed record (alg -50)
+ * `sig65` adds the ML-DSA-65 signature; without it these are the bytes that signature covers.
+ * `approval` (hex) is claim `appr`: SHA-256 of the logged bytes of the approval this record uses.
  */
-export function recordProtected({ alg, ids, kind, seq, contentType = CT_SALTED }) {
-  if (alg !== ALG_ED25519 && alg !== ALG_ML_DSA_65) throw new Error("alg must be -19 or -49");
+export function recordProtected({ alg, ids, kind, seq, approval, contentType = CT_SALTED, sig65 }) {
+  const dual = alg === ALG_ML_DSA_87;
+  if (!dual && alg !== ALG_ED25519 && alg !== ALG_ML_DSA_65) throw new Error("alg must be -19, -49 or -50");
+  if (sig65 !== undefined && !(dual && sig65 instanceof Uint8Array && sig65.length === SIG65_LEN)) throw new Error("the ML-DSA-65 signature is misplaced or has the wrong length");
   if (!HEX64.test(ids?.kid ?? "") || !HEX64.test(ids?.sub ?? "") || !HEX64.test(ids?.op ?? "")) throw new Error("kid, sub and op must be 64 lowercase hex characters");
   if (!PRINTABLE.test(ids.iss ?? "")) throw new Error("iss must be printable ASCII");
   if (ids.signer !== "agent" && ids.signer !== "intermediary") throw new Error("signer must be agent or intermediary");
   if (ids.signer === "agent" && (ids.iss !== ids.sub || contentType !== CT_SALTED)) throw new Error("agent mode: iss = sub and a salted-statement preimage");
   if (ids.signer === "intermediary" && !ids.iss.startsWith("intermediary:")) throw new Error("intermediary mode: iss starts with intermediary:");
   if (!KINDS.has(kind)) throw new Error("unknown kind");
-  const claim = new Map([["pv", 1], ["op", ids.op], ["kind", kind], ["signer", ids.signer], ["assurance", null]]);
+  const claim = new Map([["pv", dual ? 2 : 1], ["op", ids.op], ["kind", kind], ["signer", ids.signer], ["assurance", null]]);
   if (seq !== undefined && seq !== null) {
     if (!Number.isSafeInteger(seq) || seq < 1 || seq > MAX_SEQ) throw new Error("seq out of range");
     claim.set("seq", seq);
+  }
+  if (approval !== undefined && approval !== null) {
+    if (!HEX64.test(approval)) throw new Error("approval must be 64 lowercase hex characters");
+    claim.set("appr", [HASH_SHA256, fromHex(approval)]);
   }
   return cbor(new Map([
     [1, alg],
@@ -111,18 +136,19 @@ export function recordProtected({ alg, ids, kind, seq, contentType = CT_SALTED }
     [15, new Map([[1, ids.iss], [2, ids.sub], [C_FABRIC, claim]])],
     [258, HASH_SHA256],
     [259, contentType],
+    ...(sig65 ? [[H_SIG65, [ALG_ML_DSA_65, sig65]]] : []),
   ]));
 }
 
-/** Bytes to sign: ["Signature1", protected, h'' (external_aad), payload]. */
-export function sigStructure(protectedBytes, payload) {
-  return cbor(["Signature1", protectedBytes, new Uint8Array(0), payload]);
+/** Bytes to sign: ["Signature1", protected, external_aad (empty by default), payload]. */
+export function sigStructure(protectedBytes, payload, aad = NONE) {
+  return cbor(["Signature1", protectedBytes, aad, payload]);
 }
 
 /** The tagged COSE_Sign1, unprotected header {}. */
-export function assemble(protectedBytes, payload, signature) {
+export function assemble(protectedBytes, payload, signature, max = MAX_STATEMENT) {
   const out = cbor(new Tag(18, [protectedBytes, new Map(), payload, signature]));
-  if (out.length > MAX_STATEMENT) throw new Error("record statement exceeds 8192 bytes");
+  if (out.length > max) throw new Error(`record statement exceeds ${max} bytes`);
   return out;
 }
 
@@ -136,6 +162,21 @@ export async function signRecord({ alg, ids, kind, seq, payload, sign }) {
   const prot = recordProtected({ alg, ids, kind, seq });
   const sig = await sign(sigStructure(prot, payload));
   return assemble(prot, payload, sig);
+}
+
+/**
+ * Build and sign one dual-signed record (profile v2). `sign65` and `sign87` return the
+ * raw signature over the bytes they are given (not a promise), both with the EMPTY context. The
+ * ML-DSA-87 signature covers the ML-DSA-65 one.
+ */
+export function signDualRecord({ ids, kind, seq, approval, payload, sign65, sign87 }) {
+  if (!(payload instanceof Uint8Array) || payload.length !== 32) throw new Error("payload must be 32 bytes");
+  const fields = { alg: ALG_ML_DSA_87, ids, kind, seq, approval };
+  const sig65 = sign65(sigStructure(recordProtected(fields), payload, SIG65_AAD));
+  const prot = recordProtected({ ...fields, sig65 });
+  const sig87 = sign87(sigStructure(prot, payload));
+  if (!(sig87 instanceof Uint8Array) || sig87.length !== SIG87_LEN) throw new Error("the ML-DSA-87 signature has the wrong length");
+  return assemble(prot, payload, sig87, MAX_DUAL_STATEMENT);
 }
 
 /** The preimage the payload hashes: salt || RFC 8785 statement (ASCII fields, keys sorted). */
@@ -195,11 +236,43 @@ export function decodeCbor(bytes) {
  * header bytes and their decoded map, the payload and the signature.
  */
 export function parseSign1(bytes) {
+  if (bytes.length > MAX_DUAL_STATEMENT) throw new Error("record statement too large");
   const t = decodeCbor(bytes);
   if (!(t instanceof Tag) || t.tag !== 18 || !Array.isArray(t.value) || t.value.length !== 4) throw new Error("not a tagged COSE_Sign1");
   const [protectedBytes, , payload, signature] = t.value;
   if (!(protectedBytes instanceof Uint8Array) || !(payload instanceof Uint8Array) || !(signature instanceof Uint8Array)) throw new Error("COSE_Sign1 parts must be byte strings");
   const header = decodeCbor(protectedBytes);
   if (!(header instanceof Map)) throw new Error("protected header is not a map");
+  if (bytes.length > MAX_STATEMENT && header.get(1) !== ALG_ML_DSA_87) throw new Error("record statement too large");
   return { protectedBytes, header, payload, signature };
+}
+
+/**
+ * Check a dual-signed record under one key (`publicKey` = pk65 || pk87). BOTH signatures
+ * must verify; `verify65` and `verify87` take (signature, message, public key), empty
+ * context. The record is rebuilt from its own fields and compared byte for byte, so a
+ * missing, extra or misshapen header, a wrong alg or pv and any other encoding are
+ * refused. Returns { kid, payload }, or null.
+ */
+export async function verifyDualRecord(bytes, publicKey, { verify65, verify87 }) {
+  if (!(publicKey instanceof Uint8Array) || publicKey.length !== PK65_LEN + PK87_LEN) return null;
+  let p0, parts, sig65;
+  try {
+    parts = parseSign1(bytes);
+    const { header, payload, signature } = parts;
+    const cwt = header.get(15), claim = cwt.get(C_FABRIC);
+    sig65 = header.get(H_SIG65)[1];
+    if (payload.length !== 32 || !sig65) return null;
+    const fields = {
+      alg: header.get(1), kind: claim.get("kind"), seq: claim.get("seq"), approval: claim.has("appr") ? toHex(claim.get("appr")[1]) : undefined, contentType: header.get(259),
+      ids: { kid: toHex(header.get(4)), iss: cwt.get(1), sub: cwt.get(2), op: claim.get("op"), signer: claim.get("signer") },
+    };
+    p0 = recordProtected(fields);
+    if (cmpBytes(assemble(recordProtected({ ...fields, sig65 }), payload, signature, MAX_DUAL_STATEMENT), bytes) !== 0) return null;
+  } catch { return null; }
+  const { protectedBytes, header, payload, signature } = parts;
+  if (signature.length !== SIG87_LEN) return null;
+  const ok65 = await verify65(sig65, sigStructure(p0, payload, SIG65_AAD), publicKey.subarray(0, PK65_LEN));
+  const ok87 = await verify87(signature, sigStructure(protectedBytes, payload), publicKey.subarray(PK65_LEN));
+  return ok65 === true && ok87 === true ? { kid: toHex(header.get(4)), payload } : null;
 }
